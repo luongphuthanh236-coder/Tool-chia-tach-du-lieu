@@ -1,0 +1,11 @@
+services:
+  excel-data-toolkit:
+    build: .
+    container_name: excel-data-toolkit
+    restart: unless-stopped
+    ports:
+      - "8501:8501"
+    environment:
+      - EXCEL_TOOLKIT_MODE=web
+      # Bỏ dấu # ở dòng dưới và đổi mật khẩu để bảo vệ quyền truy cập từ Internet
+      # - TOOLKIT_ACCESS_CODE=MatKhauCuaBan2026

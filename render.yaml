@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: excel-data-toolkit
+    runtime: docker
+    plan: free
+    healthCheckPath: /_stcore/health
+    envVars:
+      - key: EXCEL_TOOLKIT_MODE
+        value: web
+      # Thêm biến TOOLKIT_ACCESS_CODE trên dashboard Render nếu muốn bật mật khẩu truy cập
