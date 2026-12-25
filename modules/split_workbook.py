@@ -8,15 +8,17 @@ Hỗ trợ đặt quy tắc tên file đầu ra với biến {workbook}, {sheet}
 
 from __future__ import annotations
 
-from copy import copy
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
 import openpyxl
-from openpyxl.utils import get_column_letter
 
+from core.excel_style_copy import (
+    copy_entire_worksheet_with_styles,
+    copy_workbook_theme,
+)
 from core.file_utils import (
     ensure_safe_output_dir,
     ensure_unique_filepath,
@@ -111,57 +113,8 @@ def _copy_worksheet_with_formatting(
     ws_src: openpyxl.worksheet.worksheet.Worksheet,
     ws_dst: openpyxl.worksheet.worksheet.Worksheet,
 ) -> tuple[int, int]:
-    """Sao chép dữ liệu, độ rộng cột, chiều cao dòng, ô gộp và định dạng cơ bản giữa 2 worksheet."""
-    ws_dst.title = ws_src.title
-
-    max_row = ws_src.max_row or 0
-    max_col = ws_src.max_column or 0
-
-    for row in ws_src.iter_rows():
-        for cell in row:
-            dst_cell = ws_dst.cell(row=cell.row, column=cell.column, value=cell.value)
-            if cell.has_style:
-                dst_cell.font = copy(cell.font)
-                dst_cell.fill = copy(cell.fill)
-                dst_cell.border = copy(cell.border)
-                dst_cell.alignment = copy(cell.alignment)
-                dst_cell.number_format = cell.number_format
-                dst_cell.protection = copy(cell.protection)
-
-    # Sao chép độ rộng cột
-    for col_key, dim in ws_src.column_dimensions.items():
-        if dim.width is not None:
-            ws_dst.column_dimensions[col_key].width = dim.width
-        ws_dst.column_dimensions[col_key].hidden = dim.hidden
-
-    # Đảm bảo cột có dữ liệu nhưng chưa đặt độ rộng vẫn đủ dễ đọc
-    for col_idx in range(1, max_col + 1):
-        col_letter = get_column_letter(col_idx)
-        if ws_dst.column_dimensions[col_letter].width is None:
-            ws_dst.column_dimensions[col_letter].width = 14
-
-    # Sao chép chiều cao dòng
-    for row_idx, dim in ws_src.row_dimensions.items():
-        if dim.height is not None:
-            ws_dst.row_dimensions[row_idx].height = dim.height
-        ws_dst.row_dimensions[row_idx].hidden = dim.hidden
-
-    # Sao chép vùng gộp ô (merged cells)
-    for merged_range in ws_src.merged_cells.ranges:
-        ws_dst.merge_cells(str(merged_range))
-
-    # Sao chép freeze panes, auto filter và hiển thị lưới
-    if ws_src.freeze_panes:
-        ws_dst.freeze_panes = ws_src.freeze_panes
-    if ws_src.auto_filter and ws_src.auto_filter.ref:
-        ws_dst.auto_filter.ref = ws_src.auto_filter.ref
-
-    try:
-        ws_dst.views.sheetView[0].showGridLines = ws_src.views.sheetView[0].showGridLines
-    except Exception:
-        pass
-
-    return max_row, max_col
+    """Sao chép nguyên vẹn dữ liệu, màu sắc, độ rộng cột, chiều cao dòng, ô gộp và định dạng giữa 2 worksheet."""
+    return copy_entire_worksheet_with_styles(ws_src, ws_dst)
 
 
 def split_workbook(
@@ -228,6 +181,7 @@ def split_workbook(
                 return result
 
             new_wb = openpyxl.Workbook()
+            copy_workbook_theme(wb_src, new_wb)
             ws_dst = new_wb.active
             max_row, max_col = _copy_worksheet_with_formatting(ws_src, ws_dst)
 

@@ -255,7 +255,7 @@ def _render_single_sheet_split_tab() -> None:
             key="mod1_file_prefix",
         )
         preserve_format = st.checkbox(
-            "Giữ tiêu đề, độ rộng cột và định dạng số/ngày từ file gốc",
+            "Giữ nguyên định dạng gốc (màu sắc, font, viền, căn lề, độ rộng cột, chiều cao hàng, tiêu đề gộp ô)",
             value=True,
             key="mod1_preserve_fmt",
         )
@@ -554,7 +554,7 @@ def _render_multi_sheet_split_tab() -> None:
             key="mod1_multi_prefix",
         )
         preserve_format = st.checkbox(
-            "Giữ nguyên tiêu đề, độ rộng cột và định dạng số/ngày riêng của từng sheet",
+            "Giữ nguyên định dạng gốc từng sheet (màu sắc, font, viền, căn lề, độ rộng cột, chiều cao hàng, gộp ô)",
             value=True,
             key="mod1_multi_preserve_fmt",
         )

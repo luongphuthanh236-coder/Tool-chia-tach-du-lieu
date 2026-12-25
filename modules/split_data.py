@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Literal
 
+import openpyxl
 import pandas as pd
 
 from core.constants import EXCEL_MAX_DATA_ROWS
@@ -27,6 +28,10 @@ from core.excel_io import (
     read_sheet_headers,
     write_dataframe_to_excel,
     write_multi_sheet_excel,
+)
+from core.excel_style_copy import (
+    should_use_full_style_copy,
+    write_styled_multi_sheet_workbook,
 )
 from core.file_utils import (
     ensure_safe_output_dir,
@@ -224,17 +229,122 @@ def _export_groups(
     output_mode: Literal["multiple_files", "multiple_sheets"],
     file_prefix: str,
     preserve_format: bool,
+    warnings_out: list[str] | None = None,
     progress_callback: ProgressCallback | None = None,
 ) -> tuple[list[Path], list[SplitGroupSummary]]:
-    """Xuất các nhóm dữ liệu đã tách thành nhiều file hoặc nhiều sheet."""
+    """Xuất các nhóm dữ liệu đã tách thành nhiều file hoặc nhiều sheet.
+
+    Khi preserve_format=True và file ở ngưỡng chuẩn, sao chép nguyên vẹn toàn bộ định dạng
+    gốc (màu sắc, font, viền, căn lề, độ rộng cột, chiều cao hàng, tiêu đề gộp ô, theme)
+    từ file nguồn bằng OpenPyXL. Với file quá lớn sẽ tự động dùng XlsxWriter nhanh nhẹ RAM.
+    """
+    total_rows = sum(len(sub_df) for sub_df in groups_map.values())
+    use_full_style, style_warn = should_use_full_style_copy(
+        source_path=source_path,
+        total_data_rows=total_rows,
+        preserve_format=preserve_format,
+    )
+    if style_warn and warnings_out is not None:
+        warnings_out.append(style_warn)
+
+    output_files: list[Path] = []
+    summaries: list[SplitGroupSummary] = []
+
+    if use_full_style:
+        _notify(progress_callback, 0.35, "Đang nạp nguyên bản định dạng từ file nguồn...")
+        wb_src = openpyxl.load_workbook(
+            filename=str(source_path),
+            data_only=True,
+            read_only=False,
+        )
+        try:
+            if output_mode == "multiple_sheets":
+                _notify(
+                    progress_callback,
+                    0.65,
+                    "Đang ghi các nhóm vào nhiều sheet giữ nguyên định dạng gốc...",
+                )
+                base_name = file_prefix.strip() or f"{source_path.stem}_TachSheet"
+                out_file = ensure_unique_filepath(
+                    directory=output_dir,
+                    filename=base_name,
+                    extension=".xlsx",
+                    source_paths=[source_path],
+                )
+                sheet_specs = [
+                    (
+                        sheet_name,
+                        group_name,
+                        [int(idx) + header_row + 1 for idx in sub_df.index],
+                        header_row,
+                    )
+                    for group_name, sub_df in groups_map.items()
+                ]
+                written_path, sheet_name_map = write_styled_multi_sheet_workbook(
+                    wb_src=wb_src,
+                    sheet_specs=sheet_specs,
+                    output_path=out_file,
+                    source_paths=[source_path],
+                )
+                output_files.append(written_path)
+                for group_name, sub_df in groups_map.items():
+                    actual_sheet = sheet_name_map[group_name]
+                    summaries.append(
+                        SplitGroupSummary(
+                            group_name=group_name,
+                            row_count=len(sub_df),
+                            output_target=f"{written_path.name} → Sheet [{actual_sheet}]",
+                        )
+                    )
+                _notify(progress_callback, 1.0, "Hoàn tất xuất file nhiều sheet giữ nguyên định dạng.")
+                return output_files, summaries
+
+            total = max(len(groups_map), 1)
+            prefix_clean = (
+                sanitize_filename(file_prefix, default="", max_len=40)
+                if file_prefix.strip()
+                else ""
+            )
+            for idx, (group_name, sub_df) in enumerate(groups_map.items(), start=1):
+                pct = 0.40 + 0.58 * (idx / total)
+                _notify(
+                    progress_callback,
+                    pct,
+                    f"Đang xuất nhóm {idx}/{total} (giữ nguyên định dạng): {group_name} ({len(sub_df):,} dòng)...",
+                )
+                raw_filename = f"{prefix_clean}_{group_name}" if prefix_clean else group_name
+                out_file = ensure_unique_filepath(
+                    directory=output_dir,
+                    filename=raw_filename,
+                    extension=".xlsx",
+                    source_paths=[source_path],
+                )
+                row_indices = [int(i) + header_row + 1 for i in sub_df.index]
+                written_path, _ = write_styled_multi_sheet_workbook(
+                    wb_src=wb_src,
+                    sheet_specs=[(sheet_name, sheet_name, row_indices, header_row)],
+                    output_path=out_file,
+                    source_paths=[source_path],
+                )
+                output_files.append(written_path)
+                summaries.append(
+                    SplitGroupSummary(
+                        group_name=group_name,
+                        row_count=len(sub_df),
+                        output_target=written_path.name,
+                    )
+                )
+            _notify(progress_callback, 1.0, "Hoàn tất tách và xuất các file Excel giữ nguyên định dạng.")
+            return output_files, summaries
+        finally:
+            wb_src.close()
+
+    # Chế độ nhanh (XlsxWriter) cho file quá lớn hoặc khi người dùng tắt giữ định dạng
     format_profile = (
         extract_sheet_format_profile(source_path, sheet_name, header_row=header_row)
         if preserve_format
         else None
     )
-
-    output_files: list[Path] = []
-    summaries: list[SplitGroupSummary] = []
 
     if output_mode == "multiple_sheets":
         _notify(progress_callback, 0.70, "Đang ghi các nhóm vào nhiều sheet trong 1 file Excel...")
@@ -264,7 +374,7 @@ def _export_groups(
         _notify(progress_callback, 1.0, "Hoàn tất xuất file nhiều sheet.")
         return output_files, summaries
 
-    # Xuất thành nhiều file Excel riêng biệt
+    # Xuất thành nhiều file Excel riêng biệt (XlsxWriter)
     total = max(len(groups_map), 1)
     prefix_clean = sanitize_filename(file_prefix, default="", max_len=40) if file_prefix.strip() else ""
 
@@ -453,6 +563,7 @@ def split_data(
             output_mode=output_mode,
             file_prefix=file_prefix,
             preserve_format=preserve_format,
+            warnings_out=result.warnings,
             progress_callback=progress_callback,
         )
 
@@ -693,11 +804,6 @@ def split_multi_sheet_by_common_columns(
             result.input_sheet_rows[s_name] = len(df)
             result.output_sheet_rows[s_name] = 0
 
-            if preserve_format:
-                sheet_profiles[s_name] = extract_sheet_format_profile(
-                    src_path, s_name, header_row=h_row
-                )
-
             raw_keys = _build_composite_key_series(df, split_columns, empty_label="Trong")
             norm_keys = raw_keys.str.lower() if case_insensitive else raw_keys
             sheet_key_series[s_name] = norm_keys
@@ -776,46 +882,96 @@ def split_multi_sheet_by_common_columns(
         )
 
         # 4. Xuất từng nhóm thành 1 file Excel riêng chứa đầy đủ các sheet tương ứng
+        total_data_rows = sum(result.input_sheet_rows.values())
+        use_full_style, style_warn = should_use_full_style_copy(
+            source_path=src_path,
+            total_data_rows=total_data_rows,
+            preserve_format=preserve_format,
+        )
+        if style_warn:
+            result.warnings.append(style_warn)
+
         total_bundles = len(export_bundles)
-        for idx, (group_label, bundle_sheets) in enumerate(export_bundles, start=1):
-            _notify(
-                progress_callback,
-                0.40 + 0.58 * (idx / total_bundles),
-                f"Đang xuất file {idx}/{total_bundles}: {group_label}...",
-            )
-            raw_fname = _format_multi_sheet_filename(
-                pattern=naming_pattern,
-                workbook_stem=src_path.stem,
-                group_key=group_label,
-                prefix=file_prefix,
-                index=idx,
-                total=total_bundles,
-            )
-            out_file = ensure_unique_filepath(
-                directory=target_dir,
-                filename=raw_fname,
-                extension=".xlsx",
-                source_paths=[src_path],
-            )
-            written_path, _ = write_multi_sheet_excel(
-                sheets_map=bundle_sheets,
-                output_path=out_file,
-                sheet_profiles=sheet_profiles if preserve_format else None,
-                source_paths=[src_path],
-            )
-
-            row_counts = {s_name: len(sub_df) for s_name, sub_df in bundle_sheets.items()}
-            for s_name, cnt in row_counts.items():
-                result.output_sheet_rows[s_name] = result.output_sheet_rows.get(s_name, 0) + cnt
-
-            result.output_files.append(written_path)
-            result.file_summaries.append(
-                MultiSheetFileSummary(
-                    group_key=group_label,
-                    output_file=written_path,
-                    sheet_row_counts=row_counts,
+        wb_src = None
+        try:
+            if use_full_style:
+                _notify(progress_callback, 0.38, "Đang nạp nguyên bản định dạng các sheet từ file nguồn...")
+                wb_src = openpyxl.load_workbook(
+                    filename=str(src_path),
+                    data_only=True,
+                    read_only=False,
                 )
-            )
+
+            for idx, (group_label, bundle_sheets) in enumerate(export_bundles, start=1):
+                _notify(
+                    progress_callback,
+                    0.40 + 0.58 * (idx / total_bundles),
+                    f"Đang xuất file {idx}/{total_bundles}"
+                    f"{' (giữ nguyên định dạng)' if use_full_style else ''}: {group_label}...",
+                )
+                raw_fname = _format_multi_sheet_filename(
+                    pattern=naming_pattern,
+                    workbook_stem=src_path.stem,
+                    group_key=group_label,
+                    prefix=file_prefix,
+                    index=idx,
+                    total=total_bundles,
+                )
+                out_file = ensure_unique_filepath(
+                    directory=target_dir,
+                    filename=raw_fname,
+                    extension=".xlsx",
+                    source_paths=[src_path],
+                )
+
+                if use_full_style and wb_src is not None:
+                    sheet_specs = [
+                        (
+                            s_name,
+                            s_name,
+                            [
+                                int(i) + (header_rows or {}).get(s_name, default_header_row) + 1
+                                for i in sub_df.index
+                            ],
+                            (header_rows or {}).get(s_name, default_header_row),
+                        )
+                        for s_name, sub_df in bundle_sheets.items()
+                    ]
+                    written_path, _ = write_styled_multi_sheet_workbook(
+                        wb_src=wb_src,
+                        sheet_specs=sheet_specs,
+                        output_path=out_file,
+                        source_paths=[src_path],
+                    )
+                else:
+                    if preserve_format and not sheet_profiles:
+                        for s_name in sheet_names:
+                            h_row = (header_rows or {}).get(s_name, default_header_row)
+                            sheet_profiles[s_name] = extract_sheet_format_profile(
+                                src_path, s_name, header_row=h_row
+                            )
+                    written_path, _ = write_multi_sheet_excel(
+                        sheets_map=bundle_sheets,
+                        output_path=out_file,
+                        sheet_profiles=sheet_profiles if preserve_format else None,
+                        source_paths=[src_path],
+                    )
+
+                row_counts = {s_name: len(sub_df) for s_name, sub_df in bundle_sheets.items()}
+                for s_name, cnt in row_counts.items():
+                    result.output_sheet_rows[s_name] = result.output_sheet_rows.get(s_name, 0) + cnt
+
+                result.output_files.append(written_path)
+                result.file_summaries.append(
+                    MultiSheetFileSummary(
+                        group_key=group_label,
+                        output_file=written_path,
+                        sheet_row_counts=row_counts,
+                    )
+                )
+        finally:
+            if wb_src is not None:
+                wb_src.close()
 
         result.success = True
         result.output_dir = target_dir
