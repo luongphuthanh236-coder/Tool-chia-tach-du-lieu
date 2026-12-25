@@ -21,8 +21,10 @@ import pandas as pd
 
 from core.constants import EXCEL_MAX_DATA_ROWS
 from core.excel_io import (
+    SheetFormatProfile,
     extract_sheet_format_profile,
     read_sheet_dataframe,
+    read_sheet_headers,
     write_dataframe_to_excel,
     write_multi_sheet_excel,
 )
@@ -474,4 +476,360 @@ def split_data(
     except Exception as exc:
         logger.exception("Lỗi trong Module 01 (Tách dữ liệu): %s", src_path)
         result.error_message = f"Đã xảy ra lỗi khi tách dữ liệu: {exc}"
+        return result
+
+
+# ==============================================================================
+# TÁCH ĐỒNG BỘ NHIỀU SHEET (2+ SHEET CÙNG TRƯỜNG KHÓA -> NHIỀU FILE EXCEL RIÊNG)
+# ==============================================================================
+
+
+@dataclass
+class MultiSheetFileSummary:
+    """Thống kê một file Excel nhỏ sau khi tách đồng bộ nhiều sheet."""
+
+    group_key: str
+    output_file: Path
+    sheet_row_counts: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def total_rows(self) -> int:
+        return sum(self.sheet_row_counts.values())
+
+
+@dataclass
+class MultiSheetSplitResult:
+    """Kết quả tổng hợp cho tính năng tách đồng bộ nhiều sheet theo trường chung."""
+
+    success: bool
+    input_sheet_rows: dict[str, int] = field(default_factory=dict)
+    output_sheet_rows: dict[str, int] = field(default_factory=dict)
+    output_dir: Path | None = None
+    output_files: list[Path] = field(default_factory=list)
+    file_summaries: list[MultiSheetFileSummary] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    error_message: str = ""
+
+
+def find_common_columns_across_sheets(
+    file_path: str | Path,
+    sheet_names: list[str],
+    header_rows: dict[str, int] | None = None,
+    default_header_row: int = 1,
+) -> tuple[list[str], dict[str, list[str]]]:
+    """Tìm các trường thông tin (tên cột) giống nhau xuất hiện ở tất cả các sheet được chọn.
+
+    Chỉ đọc dòng tiêu đề ở chế độ read_only (không nạp dữ liệu vào RAM).
+    Trả về (danh sách cột chung theo thứ tự sheet đầu tiên, map sheet -> danh sách cột).
+    """
+    sheet_headers: dict[str, list[str]] = {}
+    for s_name in sheet_names:
+        h_row = (header_rows or {}).get(s_name, default_header_row)
+        sheet_headers[s_name] = read_sheet_headers(file_path, s_name, header_row=h_row)
+
+    if not sheet_names:
+        return [], sheet_headers
+
+    first_cols = sheet_headers[sheet_names[0]]
+    other_sets = [set(sheet_headers[s]) for s in sheet_names[1:]]
+    common = [c for c in first_cols if all(c in s_set for s_set in other_sets)]
+    return common, sheet_headers
+
+
+def _build_composite_key_series(
+    df: pd.DataFrame,
+    split_columns: list[str],
+    empty_label: str = "Trong",
+    separator: str = " - ",
+) -> pd.Series:
+    """Tạo chuỗi khóa nhóm đồng nhất từ 1 hoặc nhiều cột dùng chung."""
+    if len(split_columns) == 1:
+        col = split_columns[0]
+        return df[col].map(lambda v: _format_group_key(v, empty_label=empty_label))
+
+    parts = [
+        df[col].map(lambda v: _format_group_key(v, empty_label=empty_label))
+        for col in split_columns
+    ]
+    combined = parts[0]
+    for p in parts[1:]:
+        combined = combined + separator + p
+    return combined
+
+
+def get_multi_sheet_unique_keys(
+    file_path: str | Path,
+    sheet_names: list[str],
+    split_columns: list[str],
+    header_rows: dict[str, int] | None = None,
+    default_header_row: int = 1,
+    max_unique: int = 5000,
+) -> tuple[list[str], int]:
+    """Lấy toàn bộ tập hợp giá trị khóa duy nhất xuất hiện trên các sheet đã chọn."""
+    if not sheet_names or not split_columns:
+        return [], 0
+
+    ordered_keys: list[str] = []
+    seen: set[str] = set()
+
+    for s_name in sheet_names:
+        h_row = (header_rows or {}).get(s_name, default_header_row)
+        df, _ = read_sheet_dataframe(file_path, s_name, header_row=h_row)
+        missing = [c for c in split_columns if c not in df.columns]
+        if missing:
+            raise ValueError(
+                f"Sheet '{s_name}' không có cột chung: {', '.join(missing)}."
+            )
+        if df.empty:
+            continue
+        series = _build_composite_key_series(df, split_columns, empty_label="Trong")
+        for val in dict.fromkeys(series.tolist()):
+            if val not in seen:
+                seen.add(val)
+                ordered_keys.append(val)
+
+    return ordered_keys[:max_unique], len(ordered_keys)
+
+
+def _format_multi_sheet_filename(
+    pattern: str,
+    workbook_stem: str,
+    group_key: str,
+    prefix: str,
+    index: int,
+    total: int,
+) -> str:
+    """Sinh tên file đầu ra (chưa gồm .xlsx) cho từng nhóm khóa tách nhiều sheet."""
+    from datetime import datetime
+
+    pad = max(2, len(str(max(total, 1))))
+    idx_str = f"{index:0{pad}d}"
+    date_str = datetime.now().strftime("%Y%m%d")
+    clean_prefix = prefix.strip()
+
+    template = (pattern or "").strip()
+    if not template:
+        template = "{prefix}_{key}" if clean_prefix else "{key}"
+
+    rendered = (
+        template.replace("{workbook}", workbook_stem)
+        .replace("{key}", group_key)
+        .replace("{prefix}", clean_prefix)
+        .replace("{index}", idx_str)
+        .replace("{date}", date_str)
+    )
+    # Loại bỏ dấu gạch dưới thừa đầu/cuối nếu {prefix} trống
+    rendered = rendered.strip(" _-")
+    return sanitize_filename(rendered, default=f"Nhom_{idx_str}")
+
+
+def split_multi_sheet_by_common_columns(
+    file_path: str | Path,
+    sheet_names: list[str],
+    split_columns: list[str],
+    output_dir: str | Path,
+    header_rows: dict[str, int] | None = None,
+    default_header_row: int = 1,
+    selected_keys: list[str] | None = None,
+    include_remaining: bool = False,
+    keep_empty_sheets: bool = True,
+    case_insensitive: bool = False,
+    naming_pattern: str = "{key}",
+    file_prefix: str = "",
+    preserve_format: bool = True,
+    create_timestamp_folder: bool = True,
+    progress_callback: ProgressCallback | None = None,
+) -> MultiSheetSplitResult:
+    """Tách đồng bộ nhiều sheet (2+ sheet) trong 1 file Excel theo các trường thông tin giống nhau.
+
+    Mỗi giá trị (hoặc tổ hợp giá trị) của các trường khóa chung sẽ được xuất thành
+    1 file Excel riêng biệt chứa đầy đủ các sheet đã chọn tương ứng với khóa đó,
+    bảo toàn tên sheet, tiêu đề, độ rộng cột và định dạng riêng của từng sheet.
+    """
+    src_path = Path(file_path)
+    result = MultiSheetSplitResult(success=False)
+
+    try:
+        _notify(progress_callback, 0.05, "Đang kiểm tra file nguồn và danh sách sheet...")
+        if len(sheet_names) < 2:
+            result.error_message = "Vui lòng chọn ít nhất 2 sheet để tách đồng bộ."
+            return result
+        if not split_columns:
+            result.error_message = "Vui lòng chọn ít nhất 1 cột chung giữa các sheet để tách."
+            return result
+
+        validation = validate_excel_file(src_path)
+        if not validation.is_valid:
+            result.error_message = " ".join(validation.errors)
+            return result
+        result.warnings.extend(validation.warnings)
+
+        # 1. Đọc toàn bộ dữ liệu và profile định dạng cho từng sheet được chọn
+        sheet_dfs: dict[str, pd.DataFrame] = {}
+        sheet_key_series: dict[str, pd.Series] = {}
+        sheet_profiles: dict[str, SheetFormatProfile] = {}
+
+        # Ánh xạ từ khóa chuẩn hóa (có thể bỏ qua hoa/thường) -> nhãn hiển thị đẹp đầu tiên
+        canonical_to_display: dict[str, str] = {}
+
+        total_sheets = len(sheet_names)
+        for s_idx, s_name in enumerate(sheet_names, start=1):
+            _notify(
+                progress_callback,
+                0.08 + 0.27 * (s_idx / total_sheets),
+                f"Đang đọc sheet {s_idx}/{total_sheets}: '{s_name}'...",
+            )
+            h_row = (header_rows or {}).get(s_name, default_header_row)
+            df, _ = read_sheet_dataframe(src_path, s_name, header_row=h_row)
+
+            missing_cols = [c for c in split_columns if c not in df.columns]
+            if missing_cols:
+                result.error_message = (
+                    f"Sheet '{s_name}' thiếu cột khóa chung: {', '.join(missing_cols)}."
+                )
+                return result
+
+            sheet_dfs[s_name] = df
+            result.input_sheet_rows[s_name] = len(df)
+            result.output_sheet_rows[s_name] = 0
+
+            if preserve_format:
+                sheet_profiles[s_name] = extract_sheet_format_profile(
+                    src_path, s_name, header_row=h_row
+                )
+
+            raw_keys = _build_composite_key_series(df, split_columns, empty_label="Trong")
+            norm_keys = raw_keys.str.lower() if case_insensitive else raw_keys
+            sheet_key_series[s_name] = norm_keys
+
+            for disp_val, norm_val in zip(raw_keys.tolist(), norm_keys.tolist()):
+                if norm_val not in canonical_to_display:
+                    canonical_to_display[norm_val] = disp_val
+
+        if not canonical_to_display:
+            result.error_message = "Các sheet được chọn không có dòng dữ liệu nào để tách."
+            return result
+
+        # 2. Xác định danh sách khóa mục tiêu cần xuất
+        if selected_keys:
+            selected_norm_set: set[str] = set()
+            target_keys: list[tuple[str, str]] = []  # (norm_key, display_label)
+            for k in selected_keys:
+                norm_k = k.lower() if case_insensitive else k
+                if norm_k in canonical_to_display and norm_k not in selected_norm_set:
+                    selected_norm_set.add(norm_k)
+                    target_keys.append((norm_k, canonical_to_display[norm_k]))
+            if not target_keys:
+                result.error_message = "Không tìm thấy dòng dữ liệu nào khớp với danh sách giá trị đã chọn."
+                return result
+        else:
+            selected_norm_set = set(canonical_to_display.keys())
+            target_keys = list(canonical_to_display.items())
+
+        # 3. Chuẩn bị các gói dữ liệu (mỗi gói -> 1 file Excel chứa đủ các sheet)
+        export_bundles: list[tuple[str, dict[str, pd.DataFrame]]] = []
+
+        for norm_k, display_k in target_keys:
+            bundle_sheets: dict[str, pd.DataFrame] = {}
+            has_any_row = False
+            for s_name in sheet_names:
+                df = sheet_dfs[s_name]
+                mask = sheet_key_series[s_name] == norm_k
+                sub_df = df.loc[mask].copy()
+                if not sub_df.empty:
+                    has_any_row = True
+                if keep_empty_sheets or not sub_df.empty:
+                    bundle_sheets[s_name] = sub_df
+            if has_any_row and bundle_sheets:
+                export_bundles.append((display_k, bundle_sheets))
+
+        if selected_keys and include_remaining:
+            rem_sheets: dict[str, pd.DataFrame] = {}
+            has_rem_row = False
+            for s_name in sheet_names:
+                df = sheet_dfs[s_name]
+                mask = ~sheet_key_series[s_name].isin(selected_norm_set)
+                sub_df = df.loc[mask].copy()
+                if not sub_df.empty:
+                    has_rem_row = True
+                if keep_empty_sheets or not sub_df.empty:
+                    rem_sheets[s_name] = sub_df
+            if has_rem_row and rem_sheets:
+                export_bundles.append(("ConLai", rem_sheets))
+
+        if not export_bundles:
+            result.error_message = "Không tạo được file kết quả nào từ cấu hình đã chọn."
+            return result
+
+        # Kiểm tra giới hạn dòng Excel cho tất cả các sheet trước khi ghi file
+        for group_label, bundle_sheets in export_bundles:
+            for s_name, sub_df in bundle_sheets.items():
+                ok_rows, err_msg = check_excel_row_limit(len(sub_df), include_header=True)
+                if not ok_rows:
+                    result.error_message = f"Nhóm '{group_label}' - Sheet '{s_name}': {err_msg}"
+                    return result
+
+        target_dir = ensure_safe_output_dir(
+            base_dir=output_dir,
+            prefix=f"TachNhieuSheet_{src_path.stem}",
+            create_subfolder=create_timestamp_folder,
+        )
+
+        # 4. Xuất từng nhóm thành 1 file Excel riêng chứa đầy đủ các sheet tương ứng
+        total_bundles = len(export_bundles)
+        for idx, (group_label, bundle_sheets) in enumerate(export_bundles, start=1):
+            _notify(
+                progress_callback,
+                0.40 + 0.58 * (idx / total_bundles),
+                f"Đang xuất file {idx}/{total_bundles}: {group_label}...",
+            )
+            raw_fname = _format_multi_sheet_filename(
+                pattern=naming_pattern,
+                workbook_stem=src_path.stem,
+                group_key=group_label,
+                prefix=file_prefix,
+                index=idx,
+                total=total_bundles,
+            )
+            out_file = ensure_unique_filepath(
+                directory=target_dir,
+                filename=raw_fname,
+                extension=".xlsx",
+                source_paths=[src_path],
+            )
+            written_path, _ = write_multi_sheet_excel(
+                sheets_map=bundle_sheets,
+                output_path=out_file,
+                sheet_profiles=sheet_profiles if preserve_format else None,
+                source_paths=[src_path],
+            )
+
+            row_counts = {s_name: len(sub_df) for s_name, sub_df in bundle_sheets.items()}
+            for s_name, cnt in row_counts.items():
+                result.output_sheet_rows[s_name] = result.output_sheet_rows.get(s_name, 0) + cnt
+
+            result.output_files.append(written_path)
+            result.file_summaries.append(
+                MultiSheetFileSummary(
+                    group_key=group_label,
+                    output_file=written_path,
+                    sheet_row_counts=row_counts,
+                )
+            )
+
+        result.success = True
+        result.output_dir = target_dir
+        _notify(progress_callback, 1.0, "Hoàn tất tách đồng bộ nhiều sheet.")
+        logger.info(
+            "Tách đồng bộ nhiều sheet thành công: %s | sheets=%s | cols=%s | tạo %d file",
+            src_path.name,
+            sheet_names,
+            split_columns,
+            len(result.output_files),
+        )
+        return result
+
+    except Exception as exc:
+        logger.exception("Lỗi trong Module 01 (Tách đồng bộ nhiều sheet): %s", src_path)
+        result.error_message = f"Đã xảy ra lỗi khi tách đồng bộ nhiều sheet: {exc}"
         return result

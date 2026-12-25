@@ -9,9 +9,8 @@
 ## 1. Tính năng chính (4 Module độc lập)
 
 ### ✂️ Module 01: Tách dữ liệu
-- Chọn 1 file Excel (`.xlsx`, `.xlsm`), chọn 1 sheet và dòng tiêu đề.
-- 4 phương thức tách: **Theo giá trị một cột**, **Theo số lượng dòng**, **Theo danh sách giá trị được chọn**, và **Theo nhiều điều kiện lọc (`AND`/`OR`)**.
-- Xuất thành **nhiều file Excel riêng** hoặc **nhiều sheet trong 1 file Excel**, giữ tiêu đề, độ rộng cột và định dạng số/ngày từ file gốc.
+- **Tách dữ liệu trên 1 sheet**: Chọn 1 file Excel (`.xlsx`, `.xlsm`), chọn 1 sheet và dòng tiêu đề; hỗ trợ 4 phương thức (**Theo giá trị một cột**, **Theo số lượng dòng**, **Theo danh sách giá trị được chọn**, **Theo nhiều điều kiện lọc `AND`/`OR`**); xuất thành nhiều file hoặc nhiều sheet.
+- **Tách đồng bộ nhiều sheet (2+ sheet cùng trường chung)**: Chọn 1 file Excel gồm 2 hoặc nhiều sheet có chung 1 hoặc nhiều trường thông tin (ví dụ: `ChiNhanh`, `MaDonVi`, `Thang`...); tự động tìm cột chung, tách mỗi giá trị/tổ hợp thành **1 file Excel nhỏ riêng** chứa đầy đủ các sheet tương ứng, giữ nguyên tên sheet, tiêu đề, độ rộng cột và định dạng số/ngày riêng từng sheet.
 
 ### 📑 Module 02: Tách Workbook
 - Đọc toàn bộ danh sách sheet nhẹ RAM (`read_only=True`), chọn sheet cần tách.
